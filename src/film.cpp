@@ -8,6 +8,7 @@
 #include "encoder.h"
 #include "kinora/parallel.h"
 #include "process.h"
+#include "workers.h"
 #ifdef _WIN32
 #include <io.h>
 #define KINORA_TTY _isatty(_fileno(stderr))
@@ -365,11 +366,25 @@ int Film::run(int argc, char** argv) try {
     }
     todo = 0;
     for (auto& g : segs) if (g.need) todo += g.b - g.a;
+    std::vector<int> frames;
+    for (auto& g : segs) if (g.need) for (int f = g.a; f < g.b; f++) frames.push_back(f);
+    // Started before any ffmpeg, whose pipe the copies would otherwise hold open.
+    auto crew = FrameWorkers::start(frames, packedSize(pw, ph, enc), [&](int f, uint8_t* px) {
+      Canvas c(float(s_.width), float(s_.height), float(scaleK));
+      setup(c);
+      draw(c, (f + 1e-4) / fps);
+      packFrame(c, enc, px);
+    });
     for (auto& g : segs) {
       if (!g.need) continue;
       std::string tmp = g.file.substr(0, g.file.size() - e.size()) + ".tmp" + e;
       auto w = openVideo(tmp, pw, ph, enc);
-      renderTo(g.a, g.b, [&](const Canvas& c, int) { w->frame(c); });
+      for (int f = g.a; f < g.b; f++) {
+        const uint8_t* px = crew ? crew->next() : nullptr;
+        if (!px) { crew.reset(); renderTo(f, f + 1, [&](const Canvas& c, int) { w->frame(c); }); continue; }
+        w->packed(px, packedSize(pw, ph, enc));
+        progress(f, nameAt(f / fps));
+      }
       w->finish();
       fs::rename(tmp, g.file);
     }

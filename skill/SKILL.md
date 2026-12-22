@@ -53,6 +53,8 @@ The headers in `engine/include/kinora/` are the full, commented reference. Look 
 ## What goes wrong
 
 - In a 3D builder use its own `t`, not `k.t`: it is called twice for motion blur.
+- Blur only what moves: `c.motionBlur(...)` around a whole frame redraws still backgrounds and text 3 to 18 times per frame. Put moving things in a `Comp`, whose layers take the samples their own movement needs, or draw everything still outside `motionBlur`. The whole frame goes inside only while the camera itself moves.
+- Watch a `--draft` (half size, about a third of the time) and fix what you see before the full render.
 - `Material::map` images and canvases: make them outside the frame function when they do not change.
 - Colours that must stay exact: `w.look.tone = Tone::Neutral`. Deep saturated floors: `specular = .25f`.
 - Fog and `background`: with a far camera raise `fogStart` past the subject, or it takes the background's tint.

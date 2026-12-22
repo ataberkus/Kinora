@@ -11,11 +11,15 @@ struct EncodeSettings {
   double fps = 30;
   bool alpha = false;
 };
+// One frame the way openVideo feeds it to ffmpeg (not for .gif).
+size_t packedSize(int w, int h, const EncodeSettings& s);
+void packFrame(const Canvas& c, const EncodeSettings& s, uint8_t* out);
 class VideoWriter {
  public:
   virtual ~VideoWriter() = default;
   virtual void frame(const Canvas& c) = 0;
   virtual void finish() = 0;   // throws if the file is not complete
+  virtual void packed(const uint8_t* frame, size_t bytes) = 0;   // a frame from packFrame
 };
 std::unique_ptr<VideoWriter> openVideo(const std::string& path, int w, int h, const EncodeSettings& s);   // through ffmpeg
 std::unique_ptr<VideoWriter> openAvi(const std::string& path, int w, int h, double fps, const Sound* audio); // built in, needs nothing

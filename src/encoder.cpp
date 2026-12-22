@@ -39,44 +39,48 @@ class FfmpegWriter : public VideoWriter {
     pipe_ = std::make_unique<Pipe>(a, true);
   }
   void frame(const Canvas& c) override {
+    buf_.resize(gif_ ? size_t(w_) * h_ * 3 : bytes(w_, h_, rgba_));
+    pack(c, w_, h_, rgba_, gif_, buf_.data());
+    packed(buf_.data(), buf_.size());
+  }
+  void packed(const uint8_t* p, size_t n) override { if (!pipe_->write(p, n)) throw std::runtime_error("ffmpeg stopped while writing " + path_); }
+  void finish() override { if (pipe_->close() != 0) throw std::runtime_error("ffmpeg could not write " + path_); }
+  static size_t bytes(int w, int h, bool rgba) { return rgba ? size_t(w) * h * 4 : size_t(w) * h * 3 / 2; }
+  static void pack(const Canvas& c, int w, int h, bool rgba, bool gif, uint8_t* out) {
     const float* p = c.px.data();
     const int W = c.pw;
-    if (rgba_ || gif_) {
-      int n = rgba_ ? 4 : 3;
-      buf_.resize(size_t(w_) * h_ * n);
-      parallelFor(h_, 32, [&](int a, int b) {
-        for (int y = a; y < b; y++) for (int x = 0; x < w_; x++) {
+    if (rgba || gif) {
+      int n = rgba ? 4 : 3;
+      parallelFor(h, 32, [&](int a, int b) {
+        for (int y = a; y < b; y++) for (int x = 0; x < w; x++) {
           const float* s = p + (size_t(y) * W + x) * 4;
-          float k = rgba_ ? 1 / std::max(1e-4f, std::min(1.f, s[3])) : 1, d = gif_ ? .5f : dither(x, y);
-          uint8_t* o = &buf_[(size_t(y) * w_ + x) * n];
+          float k = rgba ? 1 / std::max(1e-4f, std::min(1.f, s[3])) : 1, d = gif ? .5f : dither(x, y);
+          uint8_t* o = out + (size_t(y) * w + x) * n;
           for (int q = 0; q < 3; q++) o[q] = uint8_t(clamp(s[q] * k, 0, 1) * 254.99f + d);
-          if (rgba_) o[3] = uint8_t(clamp01(s[3]) * 255 + .5f);
+          if (rgba) o[3] = uint8_t(clamp01(s[3]) * 255 + .5f);
         }
       });
-    } else {
-      size_t n = size_t(w_) * h_;
-      buf_.resize(n * 3 / 2);
-      uint8_t *Y = buf_.data(), *U = Y + n, *V = U + n / 4;
-      parallelFor(h_ / 2, 16, [&](int a, int b) {
-        for (int j = a; j < b; j++) for (int i = 0; i < w_ / 2; i++) {
-          float r = 0, g = 0, bl = 0;
-          for (int q = 0; q < 4; q++) {
-            int x = i * 2 + (q & 1), y = j * 2 + (q >> 1);
-            const float* s = p + (size_t(y) * W + x) * 4;
-            float R = clamp01(s[0]), G = clamp01(s[1]), B = clamp01(s[2]);
-            r += R; g += G; bl += B;
-            Y[size_t(y) * w_ + x] = uint8_t(16 + 219 * (.2126f * R + .7152f * G + .0722f * B) + dither(x, y));
-          }
-          r *= .25f; g *= .25f; bl *= .25f;
-          float l = .2126f * r + .7152f * g + .0722f * bl, d = dither(i + 37, j + 11);
-          U[size_t(j) * (w_ / 2) + i] = uint8_t(128 + 224 * (bl - l) / 1.8556f + d);
-          V[size_t(j) * (w_ / 2) + i] = uint8_t(128 + 224 * (r - l) / 1.5748f + d);
-        }
-      });
+      return;
     }
-    if (!pipe_->write(buf_.data(), buf_.size())) throw std::runtime_error("ffmpeg stopped while writing " + path_);
+    size_t n = size_t(w) * h;
+    uint8_t *Y = out, *U = Y + n, *V = U + n / 4;
+    parallelFor(h / 2, 16, [&](int a, int b) {
+      for (int j = a; j < b; j++) for (int i = 0; i < w / 2; i++) {
+        float r = 0, g = 0, bl = 0;
+        for (int q = 0; q < 4; q++) {
+          int x = i * 2 + (q & 1), y = j * 2 + (q >> 1);
+          const float* s = p + (size_t(y) * W + x) * 4;
+          float R = clamp01(s[0]), G = clamp01(s[1]), B = clamp01(s[2]);
+          r += R; g += G; bl += B;
+          Y[size_t(y) * w + x] = uint8_t(16 + 219 * (.2126f * R + .7152f * G + .0722f * B) + dither(x, y));
+        }
+        r *= .25f; g *= .25f; bl *= .25f;
+        float l = .2126f * r + .7152f * g + .0722f * bl, d = dither(i + 37, j + 11);
+        U[size_t(j) * (w / 2) + i] = uint8_t(128 + 224 * (bl - l) / 1.8556f + d);
+        V[size_t(j) * (w / 2) + i] = uint8_t(128 + 224 * (r - l) / 1.5748f + d);
+      }
+    });
   }
-  void finish() override { if (pipe_->close() != 0) throw std::runtime_error("ffmpeg could not write " + path_); }
  private:
   int w_, h_;
   std::string path_;
@@ -84,6 +88,9 @@ class FfmpegWriter : public VideoWriter {
   std::unique_ptr<Pipe> pipe_;
   std::vector<uint8_t> buf_;
 };
+
+size_t packedSize(int w, int h, const EncodeSettings& s) { return FfmpegWriter::bytes(w & ~1, h & ~1, s.alpha); }
+void packFrame(const Canvas& c, const EncodeSettings& s, uint8_t* out) { FfmpegWriter::pack(c, c.pw & ~1, c.ph & ~1, s.alpha, false, out); }
 
 // Motion-JPEG AVI with PCM sound: plays everywhere on a desktop and needs no other program.
 class AviWriter : public VideoWriter {
@@ -95,6 +102,7 @@ class AviWriter : public VideoWriter {
     header();
   }
   ~AviWriter() override { if (f_) std::fclose(f_); }
+  void packed(const uint8_t*, size_t) override { throw std::runtime_error("the AVI writer takes canvases"); }
   void frame(const Canvas& c) override {
     std::vector<uint8_t> rgb(size_t(w_) * h_ * 3), jpg;
     for (int y = 0; y < h_; y++) for (int x = 0; x < w_; x++) for (int q = 0; q < 3; q++) rgb[(size_t(y) * w_ + x) * 3 + q] = uint8_t(clamp01(c.px[(size_t(y) * c.pw + x) * 4 + q]) * 254.99f + dither(x, y));

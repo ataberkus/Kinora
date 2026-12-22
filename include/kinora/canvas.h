@@ -246,6 +246,7 @@ class Canvas {
   void touch(int x0, int y0, int x1, int y1);
   template <class F> void blendMask(const Mask& m, float k, Blend b, const F& src);
   void paintMask(const Mask& m, const Paint& p, Blend b);
+  void blendSolid(const Mask& m, float k, vec4 c);
   void rasterize(const std::vector<Path::Contour>& c, Mask& out, int pad = 0) const;
   struct Line { std::vector<uint32_t> cps; int firstWord; float width; };
   std::vector<Line> layout(const std::string& s, const TextStyle& st, int& words) const;

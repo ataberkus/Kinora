@@ -5,6 +5,9 @@
 #include "kinora/parallel.h"
 #include "kinora/scene3d.h"
 #include "stb_image.h"
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include "stb_image_write.h"
 
 namespace kinora {
@@ -21,7 +24,8 @@ struct Canvas::State {
 };
 
 // Frame buffers are recycled: a layer costs only the pixels it touched.
-static std::vector<std::vector<float>> g_pool;
+// (Never destroyed: canvases in a film's globals may outlive this file's.)
+static std::vector<std::vector<float>>& pool() { static auto* p = new std::vector<std::vector<float>>; return *p; }
 static std::mutex g_poolM;
 
 Canvas::Canvas(float width, float height, float scale) : w(width), h(height) {
@@ -31,8 +35,9 @@ Canvas::Canvas(float width, float height, float scale) : w(width), h(height) {
   size_t n = size_t(pw) * ph * 4;
   {
     std::lock_guard<std::mutex> l(g_poolM);
-    for (size_t i = 0; i < g_pool.size(); i++)
-      if (g_pool[i].size() == n) { px = std::move(g_pool[i]); g_pool.erase(g_pool.begin() + i); break; }
+    auto& free = pool();
+    for (size_t i = 0; i < free.size(); i++)
+      if (free[i].size() == n) { px = std::move(free[i]); free.erase(free.begin() + i); break; }
   }
   if (px.empty()) px.assign(n, 0.f);
   State s;
@@ -45,7 +50,7 @@ Canvas::~Canvas() {
     for (int y = dy0_ + a; y < dy0_ + b; y++) std::memset(&px[(size_t(y) * pw + dx0_) * 4], 0, size_t(dx1_ - dx0_) * 16);
   });
   std::lock_guard<std::mutex> l(g_poolM);
-  if (g_pool.size() < 6) g_pool.push_back(std::move(px));
+  if (pool().size() < 6) pool().push_back(std::move(px));
 }
 void Canvas::touch(int x0, int y0, int x1, int y1) {
   dx0_ = std::min(dx0_, std::max(0, x0)); dy0_ = std::min(dy0_, std::max(0, y0));
@@ -78,9 +83,13 @@ void Canvas::rasterize(const std::vector<Path::Contour>& cs, Mask& m, int pad) c
   m.w = int(std::ceil(x1)) + pad - m.x0; m.h = int(std::ceil(y1)) + pad - m.y0;
   if (edges < 3 || x1 <= x0 || y1 <= y0) { m.w = m.h = 0; return; }
   const int W = m.w, H = m.h, stride = W + 2;
-  std::vector<float> acc(size_t(stride) * H, 0.f);
-  m.a.resize(size_t(W) * H);
-  auto band = [&](int ya, int yb) {
+  // Kept between calls and always handed back as zeros, so a shape costs its outline here, not its bounding box.
+  static thread_local std::vector<float> kept;
+  if (kept.size() < size_t(stride) * H) kept.assign(size_t(stride) * H, 0.f);
+  float* acc = kept.data();
+  m.a.assign(size_t(W) * H, 0.f);
+  auto band = [&, acc](int ya, int yb) {
+    std::vector<std::pair<int, int>> span(size_t(yb - ya), {W + 2, 0});   // the columns of each row an edge touched
     auto edge = [&](vec2 p, vec2 q) {
       p.x -= m.x0; q.x -= m.x0; p.y -= m.y0; q.y -= m.y0;
       if (p.y == q.y) return;
@@ -91,11 +100,13 @@ void Canvas::rasterize(const std::vector<Path::Contour>& cs, Mask& m, int pad) c
       if (p.y < ya) x += (ya - p.y) * dxdy;
       int last = std::min(yb, int(std::ceil(q.y)));
       for (int y = std::max(ya, int(p.y)); y < last; y++) {
-        float* row = &acc[size_t(y) * stride];
+        float* row = acc + size_t(y) * stride;
         float dy = std::min(float(y + 1), q.y) - std::max(float(y), p.y), xn = x + dxdy * dy, d = dy * dir;
         float a = clamp(std::min(x, xn), 0.f, float(W)), b = clamp(std::max(x, xn), 0.f, float(W));
         x = xn;
         int ai = int(a), bi = int(std::ceil(b));
+        auto& sp = span[size_t(y - ya)];
+        sp.first = std::min(sp.first, ai); sp.second = std::max(sp.second, std::max(ai + 2, bi + 1));
         if (bi <= ai + 1) { float mid = .5f * (a + b) - ai; row[ai] += d * (1 - mid); row[ai + 1] += d * mid; }
         else {
           float s = 1 / (b - a), af = a - ai, a0 = .5f * s * (1 - af) * (1 - af), bf = b - bi + 1, am = .5f * s * bf * bf;
@@ -117,10 +128,23 @@ void Canvas::rasterize(const std::vector<Path::Contour>& cs, Mask& m, int pad) c
       edge(c.p.back(), c.p[0]);
     }
     for (int y = ya; y < yb; y++) {
-      const float* r = &acc[size_t(y) * stride];
+      float* r = acc + size_t(y) * stride;
       float* o = &m.a[size_t(y) * W];
-      float s = 0;
-      for (int x = 0; x < W; x++) { s += r[x]; float v = std::fabs(s); o[x] = v > 1 ? 1 : (v < .002f ? 0 : v); }
+      auto [x, end] = span[size_t(y - ya)];
+      if (x >= end) continue;
+      float s = 0, v = 0;
+      const int in = std::min(end, W);
+      auto one = [&] { s += r[x]; r[x] = 0; v = std::fabs(s); v = v > 1 ? 1 : (v < .002f ? 0 : v); o[x] = v; x++; };
+#ifdef __AVX2__
+      while (x + 8 <= in) {
+        __m256i e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r + x));
+        if (_mm256_testz_si256(e, e)) { if (v != 0) _mm256_storeu_ps(o + x, _mm256_set1_ps(v)); x += 8; }   // between edges
+        else for (int i = 0; i < 8; i++) one();
+      }
+#endif
+      while (x < in) one();
+      for (int i = in; i < end; i++) r[i] = 0;
+      if (v != 0) std::fill(o + in, o + W, v);
     }
   };
   if (size_t(W) * H < 60000) band(0, H);
@@ -164,11 +188,60 @@ template <class F> void Canvas::blendMask(const Mask& m, float k, Blend mode, co
 
 static vec4 premul(Color c) { return {c.r * c.a, c.g * c.a, c.b * c.a, c.a}; }
 
+// blendMask for one colour in normal mode, which is most of what a 2D film draws. Same arithmetic, eight pixels at a time.
+void Canvas::blendSolid(const Mask& m, float k, vec4 c) {
+#if defined(__AVX2__) && defined(__FMA__)
+  const Mask* cl = st_.back().clip.get();
+  int x0 = std::max(0, m.x0), x1 = std::min(pw, m.x0 + m.w), y0 = std::max(0, m.y0), y1 = std::min(ph, m.y0 + m.h);
+  if (cl) { x0 = std::max(x0, cl->x0); x1 = std::min(x1, cl->x0 + cl->w); y0 = std::max(y0, cl->y0); y1 = std::min(y1, cl->y0 + cl->h); }
+  if (x1 <= x0 || y1 <= y0 || k <= 0) return;
+  touch(x0, y0, x1, y1);
+  auto rows = [&](int a, int b) {
+    const __m128 c4 = _mm_setr_ps(c.x, c.y, c.z, c.w);
+    const __m256 color = _mm256_set_m128(c4, c4), alpha = _mm256_set1_ps(c.w), one = _mm256_set1_ps(1), k8 = _mm256_set1_ps(k);
+    const __m256i pair[4] = {_mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1), _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+                             _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5), _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7)};
+    for (int y = y0 + a; y < y0 + b; y++) {
+      const float* ma = m.a.data() + ptrdiff_t(y - m.y0) * m.w - m.x0;
+      const float* ca = cl ? cl->a.data() + ptrdiff_t(y - cl->y0) * cl->w - cl->x0 : nullptr;
+      float* d = &px[size_t(y) * pw * 4];
+      int x = x0;
+      for (; x + 8 <= x1; x += 8) {
+        __m256 cov = _mm256_mul_ps(_mm256_loadu_ps(ma + x), k8);
+        if (ca) cov = _mm256_mul_ps(cov, _mm256_loadu_ps(ca + x));
+        if (!_mm256_movemask_ps(_mm256_cmp_ps(cov, _mm256_setzero_ps(), _CMP_GT_OQ))) continue;
+        float* q = d + x * 4;
+        if (c.w == 1 && _mm256_movemask_ps(_mm256_cmp_ps(cov, one, _CMP_EQ_OQ)) == 255) {
+          for (int i = 0; i < 4; i++) _mm256_storeu_ps(q + i * 8, color);
+          continue;
+        }
+        for (int i = 0; i < 4; i++) {
+          __m256 v = _mm256_permutevar8x32_ps(cov, pair[i]), keep = _mm256_fnmadd_ps(alpha, v, one);
+          _mm256_storeu_ps(q + i * 8, _mm256_fmadd_ps(_mm256_loadu_ps(q + i * 8), keep, _mm256_mul_ps(color, v)));
+        }
+      }
+      for (; x < x1; x++) {
+        float cov = ma[x] * k;
+        if (ca) cov *= ca[x];
+        if (cov <= 0) continue;
+        __m128 v = _mm_set1_ps(cov), keep = _mm_set1_ps(1 - c.w * cov);
+        _mm_storeu_ps(d + x * 4, _mm_fmadd_ps(_mm_loadu_ps(d + x * 4), keep, _mm_mul_ps(c4, v)));
+      }
+    }
+  };
+  if ((x1 - x0) * (y1 - y0) < 40000) rows(0, y1 - y0);
+  else parallelFor(y1 - y0, 32, rows);
+#else
+  blendMask(m, k, Blend::Normal, [c](int, int) { return c; });
+#endif
+}
+
 void Canvas::paintMask(const Mask& m, const Paint& p, Blend b) {
   float k = st_.back().alpha;
   if (p.kind == Paint::Solid || p.stops.empty()) {
     vec4 c = premul(p.kind == Paint::Solid ? p.color : Color(0, 0, 0, 0));
-    blendMask(m, k, b, [c](int, int) { return c; });
+    if (b == Blend::Normal) blendSolid(m, k, c);
+    else blendMask(m, k, b, [c](int, int) { return c; });
     return;
   }
   const int N = 512;
@@ -196,7 +269,18 @@ void Canvas::clear(const Paint& p) {
   if (p.kind == Paint::Solid) {
     vec4 c = premul(p.color);
     touch(0, 0, pw, ph);
-    parallelFor(ph, 64, [&](int a, int b) { for (size_t i = size_t(a) * pw; i < size_t(b) * pw; i++) std::memcpy(&px[i * 4], &c, 16); });
+    parallelFor(ph, 64, [&](int a, int b) {
+      size_t i = size_t(a) * pw, e = size_t(b) * pw;
+#ifdef __AVX2__
+      // Past the caches: a frame is bigger than they are, and reading the old pixels first would be for nothing.
+      if (reinterpret_cast<uintptr_t>(px.data()) % 16 == 0 && size_t(pw) * ph > 500000) {
+        const __m128 v = _mm_setr_ps(c.x, c.y, c.z, c.w);
+        for (; i < e; i++) _mm_stream_ps(&px[i * 4], v);
+        _mm_sfence();
+      }
+#endif
+      for (; i < e; i++) std::memcpy(&px[i * 4], &c, 16);
+    });
     return;
   }
   save();
@@ -523,24 +607,42 @@ void Canvas::matte(const std::function<void(Canvas&)>& content, const std::funct
 }
 void Canvas::motionBlur(double t, const std::function<void(Canvas&, double)>& fn, int n, float shutter) {
   if (!options.motionBlur || n <= 1) { fn(*this, t); return; }
-  Canvas sum(w, h, ps);
   double dt = shutter / options.fps;
-  for (int i = 0; i < n; i++) {
-    Canvas f(w, h, ps);
+  auto draw = [&](Canvas& f, int i) {
     f.options = options; f.options.motionBlur = false;
-    f.st_.back().m = st_.back().m;
+    State s;
+    s.m = st_.back().m;
+    f.st_.assign(1, s);
     fn(f, t - dt * (n - 1 - i) / n);
-    if (f.dx1_ <= f.dx0_) continue;
+  };
+  Canvas first(w, h, ps), last(w, h, ps);
+  draw(first, 0);
+  draw(last, n - 1);
+  // Nothing moved while the shutter was open: the average of equal pictures is that picture.
+  bool rest = first.dx0_ == last.dx0_ && first.dy0_ == last.dy0_ && first.dx1_ == last.dx1_ && first.dy1_ == last.dy1_;
+  for (int y = last.dy0_; rest && y < last.dy1_; y++) {
+    size_t o = (size_t(y) * pw + last.dx0_) * 4;
+    rest = last.dx1_ <= last.dx0_ || std::memcmp(&first.px[o], &last.px[o], size_t(last.dx1_ - last.dx0_) * 16) == 0;
+  }
+  if (rest) { composite(last, st_.back().alpha, st_.back().blend); return; }
+  Canvas sum(w, h, ps);
+  const float k = 1.f / n;
+  // Adds f and leaves it blank for the next moment, in one pass over its pixels.
+  auto add = [&](Canvas& f) {
+    if (f.dx1_ <= f.dx0_) return;
     sum.touch(f.dx0_, f.dy0_, f.dx1_, f.dy1_);
-    float k = 1.f / n;
     parallelFor(f.dy1_ - f.dy0_, 64, [&](int a, int b) {
       for (int y = f.dy0_ + a; y < f.dy0_ + b; y++) {
-        const float* s = &f.px[(size_t(y) * pw + f.dx0_) * 4];
+        float* s = &f.px[(size_t(y) * pw + f.dx0_) * 4];
         float* d = &sum.px[(size_t(y) * pw + f.dx0_) * 4];
-        for (int x = 0; x < (f.dx1_ - f.dx0_) * 4; x++) d[x] += s[x] * k;
+        for (int x = 0; x < (f.dx1_ - f.dx0_) * 4; x++) { d[x] += s[x] * k; s[x] = 0; }
       }
     });
-  }
+    f.dx0_ = f.dy0_ = 1 << 30; f.dx1_ = f.dy1_ = 0;
+  };
+  add(first);
+  for (int i = 1; i < n - 1; i++) { draw(first, i); add(first); }
+  add(last);
   composite(sum, st_.back().alpha, st_.back().blend);
 }
 void Canvas::shade(Rect r, const std::function<vec4(vec2, vec2)>& fn) {

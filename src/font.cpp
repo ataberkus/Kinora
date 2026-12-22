@@ -25,12 +25,14 @@ static std::string assetDir() {
   const char* e = std::getenv("KINORA_ASSETS");
   return e && *e ? e : KINORA_ASSET_DIR;
 }
-static std::map<std::string, std::shared_ptr<Font::Data>> g_fonts;
+// Made on first use and never destroyed: a film may keep fonts and text meshes in globals, which are built before
+// this file's own globals would be.
+static std::map<std::string, std::shared_ptr<Font::Data>>& fonts() { static auto* f = new std::map<std::string, std::shared_ptr<Font::Data>>; return *f; }
 static std::mutex g_fontsM;
 
 static std::shared_ptr<Font::Data> openFont(const std::string& path, int index) {
   std::lock_guard<std::mutex> l(g_fontsM);
-  auto& slot = g_fonts[path + "#" + std::to_string(index)];
+  auto& slot = fonts()[path + "#" + std::to_string(index)];
   if (slot) return slot;
   FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) throw std::runtime_error("font not found: " + path + " (set KINORA_ASSETS to the engine's assets folder)");

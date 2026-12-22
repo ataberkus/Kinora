@@ -81,7 +81,10 @@ def build(film, target=None):
     exe = Path(target) if target else CACHE / "films" / f"{film.stem}-{digest(near, [lib.name, str(film.resolve())])}{EXE}"
     if target or not exe.exists():
         exe.parent.mkdir(parents=True, exist_ok=True)
-        run([cxx, *flags(), "-Wall", "-o", str(exe), str(film), *map(str, sorted(lib.glob("*.o"))), "-pthread"])
+        # Finished under another name: a second kinora on the same film must not start a half-written program.
+        tmp = exe.with_name(f"{exe.name}.{os.getpid()}.tmp{EXE}")
+        run([cxx, *flags(), "-Wall", "-o", str(tmp), str(film), *map(str, sorted(lib.glob("*.o"))), "-pthread"])
+        os.replace(tmp, exe)
     return exe
 
 

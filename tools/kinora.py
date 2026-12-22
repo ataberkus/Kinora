@@ -81,7 +81,7 @@ def build(film, target=None):
     exe = Path(target) if target else CACHE / "films" / f"{film.stem}-{digest(near, [lib.name, str(film.resolve())])}{EXE}"
     if target or not exe.exists():
         exe.parent.mkdir(parents=True, exist_ok=True)
-        run([cxx, *flags(), "-Wall", "-o", str(exe), str(film), *map(str, sorted(lib.glob("*.o"))), "-lpthread"])
+        run([cxx, *flags(), "-Wall", "-o", str(exe), str(film), *map(str, sorted(lib.glob("*.o"))), "-pthread"])
     return exe
 
 

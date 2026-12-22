@@ -1,0 +1,14 @@
+# render output and the per-scene cache
+.kinora/
+*.mp4
+*.mov
+*.webm
+*.gif
+*.avi
+*.wav
+*.skill
+# builds
+/build/
+*.o
+__pycache__/
+.DS_Store
